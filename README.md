@@ -58,6 +58,7 @@ To emulate a device like the MPU6050:
 mimic-sim mpu6050
 ```
 
+
 ### Python API
 Basic script to toggle a pin:
 ```python
