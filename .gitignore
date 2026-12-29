@@ -2,12 +2,12 @@
 /.idea/
 /.vscode/
 
-# Build artifacts
-/build/
-/dist/
-/out/
-/target/
-/bin/
+# Build artifacts (any depth)
+build/
+dist/
+out/
+target/
+bin/
 
 *.d
 *.o
@@ -16,9 +16,13 @@
 *.hex
 *.bin
 *.map
-*.d
 
-# Logs
+# Temporary / backup files
+*.tmp
+*.new
+*.bak
+*.swp
+*.swo
 *.log
 
 # Environment files
@@ -32,11 +36,3 @@ __pycache__/
 .mypy_cache/
 .venv/
 venv/
-
-# Node/JS
-node_modules/
-coverage/
-
-# Misc
-*.swp
-*.swo

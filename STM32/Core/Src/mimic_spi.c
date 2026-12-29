@@ -3,391 +3,403 @@
 SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi2;
 SPI_HandleTypeDef hspi3;
-SPI_HandleTypeDef hspi4;
-SPI_HandleTypeDef hspi5;
 
-/* SPI CS pin tracking */
-static Mimic_SPI_CS_t spi_cs_pins[5] = {0};  // One for each SPI instance
+static Mimic_SPI_CS_t spi_cs_pins[MIMIC_SPI_COUNT] = {0};
 
-static uint8_t spi_tx_buf[2] = {0};
-static uint8_t spi_rx_buf[2] = {0};
-volatile uint8_t spi_state = 0;
-volatile uint8_t spi_active = 0;
+/* Per-instance 256-byte shadow register maps (generic, sensor-agnostic) */
+uint8_t spi_register_map[MIMIC_SPI_COUNT][MIMIC_REG_MAP_SIZE] = {0};
 
-/* ========================== SPI COMMANDS ================================== */
+/* SPI1 interrupt-driven register-map slave state */
+static uint8_t spi1_tx_buf = 0;
+static uint8_t spi1_rx_buf = 0;
+static volatile uint8_t spi1_reg_addr = 0;
+static volatile uint8_t spi1_expect_data = 0;
+static volatile uint8_t spi1_is_write = 0;
+static volatile uint8_t spi1_slave_active = 0;
 
-/**
-  * @brief  Get SPI handle from instance name
-  */
+/* ========================== SPI HELPERS =================================== */
+
+static int Mimic_GetSPIIndex(const SPI_HandleTypeDef *hspi)
+{
+    if (hspi == &hspi1) return 0;
+    if (hspi == &hspi2) return 1;
+    if (hspi == &hspi3) return 2;
+    return -1;
+}
+
 static SPI_HandleTypeDef* Mimic_GetSPIHandle(const char *instance)
 {
-    if (strcmp(instance, "SPI1") == 0 || strcmp(instance, "1") == 0)
-        return &hspi1;
-    else if (strcmp(instance, "SPI2") == 0 || strcmp(instance, "2") == 0)
-        return &hspi2;
-    else if (strcmp(instance, "SPI3") == 0 || strcmp(instance, "3") == 0)
-        return &hspi3;
-    else if (strcmp(instance, "SPI4") == 0 || strcmp(instance, "4") == 0)
-        return &hspi4;
-    else if (strcmp(instance, "SPI5") == 0 || strcmp(instance, "5") == 0)
-        return &hspi5;
+    if (strcmp(instance, "1") == 0 || strcasecmp(instance, "SPI1") == 0) return &hspi1;
+    if (strcmp(instance, "2") == 0 || strcasecmp(instance, "SPI2") == 0) return &hspi2;
+    if (strcmp(instance, "3") == 0 || strcasecmp(instance, "SPI3") == 0) return &hspi3;
     return NULL;
 }
 
-/**
-  * @brief  Configure SPI GPIO pins
-  */
-static void Mimic_ConfigureSPIGPIO(SPI_TypeDef *instance)
+static void Mimic_ConfigureSPIGPIO(SPI_TypeDef *instance, uint8_t hard_nss)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
-    
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+
     if (instance == SPI1)
     {
-        /* SPI1: PA4 (NSS), PA5 (SCK), PA6 (MISO), PA7 (MOSI) */
+        /* SPI1: PA5 (SCK), PA6 (MISO), PA7 (MOSI), optional PA4 (NSS) */
         __HAL_RCC_GPIOA_CLK_ENABLE();
-        GPIO_InitStruct.Pin = GPIO_PIN_4 | GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
-        GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-        GPIO_InitStruct.Pull = GPIO_NOPULL;
-        GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+        GPIO_InitStruct.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7 | (hard_nss ? GPIO_PIN_4 : 0U);
         GPIO_InitStruct.Alternate = GPIO_AF5_SPI1;
         HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
     }
-    else if (instance == SPI5)
+    else if (instance == SPI2)
     {
-        /* SPI5: PE12 (SCK), PE13 (MISO), PE14 (MOSI) */
-        __HAL_RCC_GPIOE_CLK_ENABLE();
-        GPIO_InitStruct.Pin = GPIO_PIN_12 | GPIO_PIN_13 | GPIO_PIN_14;
-        GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-        GPIO_InitStruct.Pull = GPIO_NOPULL;
-        GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-        GPIO_InitStruct.Alternate = GPIO_AF6_SPI4;  // SPI5 uses AF6
-        HAL_GPIO_Init(GPIOE, &GPIO_InitStruct);
+        /* SPI2: PB13 (SCK), PB14 (MISO), PB15 (MOSI) */
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        GPIO_InitStruct.Pin = GPIO_PIN_13 | GPIO_PIN_14 | GPIO_PIN_15;
+        GPIO_InitStruct.Alternate = GPIO_AF5_SPI2;
+        HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+    }
+    else if (instance == SPI3)
+    {
+        /* SPI3: PB3 (SCK), PB4 (MISO), PB5 (MOSI) */
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        GPIO_InitStruct.Pin = GPIO_PIN_3 | GPIO_PIN_4 | GPIO_PIN_5;
+        GPIO_InitStruct.Alternate = GPIO_AF6_SPI3;
+        HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
     }
 }
 
-/**
-  * @brief  Parse hex string to byte array
-  */
-/**
-  * @brief  SPI_INIT <INSTANCE> <MODE> <SPEED> [CPOL] [CPHA] [DATASIZE] [BITORDER] [CS_PIN]
-  */
+static uint32_t Mimic_SelectSPIPrescaler(uint32_t pclk, uint32_t target_hz)
+{
+    static const uint32_t prescalers[] = {
+        SPI_BAUDRATEPRESCALER_2,
+        SPI_BAUDRATEPRESCALER_4,
+        SPI_BAUDRATEPRESCALER_8,
+        SPI_BAUDRATEPRESCALER_16,
+        SPI_BAUDRATEPRESCALER_32,
+        SPI_BAUDRATEPRESCALER_64,
+        SPI_BAUDRATEPRESCALER_128,
+        SPI_BAUDRATEPRESCALER_256
+    };
+    for (uint32_t i = 0; i < 8; i++)
+    {
+        uint32_t div = 2U << i;
+        if ((pclk / div) <= target_hz)
+        {
+            return prescalers[i];
+        }
+    }
+    return SPI_BAUDRATEPRESCALER_256;
+}
+
+static void Mimic_SPI1_EnableCSInterrupt(void)
+{
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
+    /* Route EXTI4 to PA4 */
+    SYSCFG->EXTICR[1] &= ~SYSCFG_EXTICR2_EXTI4;
+    EXTI->IMR |= EXTI_IMR_MR4;
+    EXTI->FTSR |= EXTI_FTSR_TR4;
+    EXTI->RTSR &= ~EXTI_RTSR_TR4;
+    HAL_NVIC_SetPriority(EXTI4_IRQn, 3, 0);
+    HAL_NVIC_EnableIRQ(EXTI4_IRQn);
+}
+
+static void Mimic_SPI_SetCS(uint8_t spi_idx, GPIO_PinState state)
+{
+    if (spi_cs_pins[spi_idx].configured)
+    {
+        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, state);
+    }
+}
+
+/* ========================== SPI COMMANDS ================================== */
+
 void Mimic_CMD_SPI_INIT(Mimic_Command_t *cmd)
 {
     if (cmd->argc < 3)
     {
-        Mimic_SendResponse("Usage: SPI_INIT <1-5> <MASTER|SLAVE> <SPEED> [CPOL] [CPHA] [DATASIZE] [BITORDER] [CS_PIN]\r\n");
-        Mimic_SendResponse("  Example: SPI_INIT 1 MASTER 1000000\r\n");
-        Mimic_SendResponse("  Example: SPI_INIT 1 MASTER 1000000 0 0 8 MSB A4\r\n");
-        Mimic_SendResponse("  Example: SPI_INIT 2 MASTER 500000 1 1 8 MSB B12\r\n");
-        Mimic_SendResponse("  CPOL: 0|1 (default 0), CPHA: 0|1 (default 0)\r\n");
-        Mimic_SendResponse("  DATASIZE: 8|16 (default 8), BITORDER: MSB|LSB (default MSB)\r\n");
-        Mimic_SendResponse("  CS_PIN: GPIO pin for automatic CS control (e.g., A4, B12)\r\n");
+        Mimic_SendResponse("Usage: SPI_INIT <1-3> <MASTER|SLAVE> <SPEED_HZ> [CPOL] [CPHA] [8|16] [MSB|LSB] [CS_PIN]\r\n");
         return;
     }
-    
+
     SPI_HandleTypeDef *hspi = Mimic_GetSPIHandle(cmd->args[0]);
-    if (hspi == NULL)
+    int spi_idx = Mimic_GetSPIIndex(hspi);
+    if (hspi == NULL || spi_idx < 0)
     {
-        Mimic_SendResponse("ERROR: Invalid SPI instance (use 1-5)\r\n");
+        Mimic_SendResponse("ERROR: Invalid SPI instance (use 1-3)\r\n");
         return;
     }
-    
-    // Get SPI instance index (0-4)
-    uint8_t spi_idx = atoi(cmd->args[0]) - 1;
-    
-    uint32_t speed = atoi(cmd->args[2]);
-    if (speed < 100 || speed > 50000000)
-    {
-        Mimic_SendResponse("ERROR: Invalid speed (100-50000000 Hz)\r\n");
-        return;
-    }
-    
-    /* Enable SPI clock */
-    if (hspi == &hspi1)
-    {
-        __HAL_RCC_SPI1_CLK_ENABLE();
-        hspi->Instance = SPI1;
-        Mimic_ConfigureSPIGPIO(SPI1);
-    }
-    else if (hspi == &hspi2)
-    {
-        __HAL_RCC_SPI2_CLK_ENABLE();
-        hspi->Instance = SPI2;
-        Mimic_ConfigureSPIGPIO(SPI2);
-    }
-    else if (hspi == &hspi3)
-    {
-        __HAL_RCC_SPI3_CLK_ENABLE();
-        hspi->Instance = SPI3;
-        Mimic_ConfigureSPIGPIO(SPI3);
-    }
-    else if (hspi == &hspi4)
-    {
-        __HAL_RCC_SPI4_CLK_ENABLE();
-        hspi->Instance = SPI4;
-        Mimic_ConfigureSPIGPIO(SPI4);
-    }
-    else if (hspi == &hspi5)
-    {
-        __HAL_RCC_SPI5_CLK_ENABLE();
-        hspi->Instance = SPI5;
-        Mimic_ConfigureSPIGPIO(SPI5);
-    }
-    
-    /* SAFETY CHECK: Ensure we have at least 2 arguments (SPI_INIT + MODE) */
-    if (cmd->argc < 2 || cmd->args[1][0] == '\0')
-    {
-        Mimic_SendResponse("ERROR: Missing Mode (MASTER/SLAVE)\r\n");
-        return;
-    }
-    
-    /* Configure SPI parameters */
-    if (strcmp(cmd->args[1], "SLAVE") == 0)
-    {
-        /* HARDWARE SPI1 SLAVE CONFIG (SUPER FAST) */
-        if (hspi->Instance == SPI1)
-        {
-            __HAL_RCC_SPI1_CLK_ENABLE();
-            __HAL_RCC_GPIOA_CLK_ENABLE();
-            
-            GPIO_InitTypeDef GPIO_Init = {0};
-            // SCK(PA5), MISO(PA6), MOSI(PA7)
-            GPIO_Init.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
-            GPIO_Init.Mode = GPIO_MODE_AF_PP;
-            GPIO_Init.Pull = GPIO_NOPULL;
-            GPIO_Init.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-            GPIO_Init.Alternate = GPIO_AF5_SPI1;
-            HAL_GPIO_Init(GPIOA, &GPIO_Init);
-            
-            // NSS(PA4)
-            GPIO_Init.Pin = GPIO_PIN_4;
-            GPIO_Init.Mode = GPIO_MODE_AF_PP;
-            GPIO_Init.Alternate = GPIO_AF5_SPI1;
-            HAL_GPIO_Init(GPIOA, &GPIO_Init);
 
-            hspi->Instance = SPI1;
-            hspi->Init.Mode = SPI_MODE_SLAVE;
-            hspi->Init.Direction = SPI_DIRECTION_2LINES;
-            hspi->Init.DataSize = SPI_DATASIZE_8BIT;
-            hspi->Init.CLKPolarity = SPI_POLARITY_LOW;
-            hspi->Init.CLKPhase = SPI_PHASE_1EDGE;
-            hspi->Init.NSS = SPI_NSS_HARD_INPUT;
-            hspi->Init.FirstBit = SPI_FIRSTBIT_MSB;
-            HAL_SPI_Init(hspi);
-
-            /* BMP280 Calibration Data (Mapped to 7-bit SPI addresses) */
-            // Chip ID at 0xD0 (7-bit 0x50)
-            i2c_register_map[0x50] = 0x58;
-            
-            // Calibration T1-T3 (0x88-0x8D -> 0x08-0x0D)
-            // Calibration P1-P9 (0x8E-0x9F -> 0x0E-0x1F)
-            uint8_t cal[] = {
-                0x70, 0x6B, 0x43, 0x67, 0x18, 0xFC, // T1-T3
-                0x7D, 0x8D, 0x4B, 0xD6, 0xD0, 0x0B, // P1-P3
-                0x27, 0x0B, 0xF9, 0xFF, 0x8C, 0x3C, // P4-P6
-                0xF8, 0xF9, 0xAC, 0x26, 0x0A, 0xD1  // P7-P9
-            };
-            for(int i=0; i<24; i++) i2c_register_map[0x08+i] = cal[i];
-
-            // Data Registers (0xF7-0xFC -> 0x77-0x7C)
-            i2c_register_map[0x77] = 0x50; i2c_register_map[0x78] = 0xC3; i2c_register_map[0x79] = 0x00; // Pressure
-            i2c_register_map[0x7A] = 0x80; i2c_register_map[0x7B] = 0x00; i2c_register_map[0x7C] = 0x00; // Temp
-            
-            spi_active = 1;
-            
-            HAL_NVIC_SetPriority(SPI1_IRQn, 5, 0); 
-            HAL_NVIC_EnableIRQ(SPI1_IRQn);
-            HAL_NVIC_SetPriority(EXTI4_IRQn, 5, 0); 
-            HAL_NVIC_EnableIRQ(EXTI4_IRQn);
-
-            // Chamber the ID immediately for zero latency
-            spi_tx_buf[0] = 0x58;
-            HAL_SPI_TransmitReceive_IT(hspi, (uint8_t*)&spi_tx_buf[0], (uint8_t*)&spi_rx_buf[0], 1);
-            Mimic_SendResponse("OK: SPI1 SLAVE MODE 0 READY\r\n");
-            return;
-        }
-        else
-        {
-            hspi->Init.Mode = SPI_MODE_SLAVE;
-            hspi->Init.NSS = SPI_NSS_SOFT;
-        }
-    }
-    else if (strcmp(cmd->args[1], "MASTER") == 0)
-    {
-        hspi->Init.Mode = SPI_MODE_MASTER;
-        hspi->Init.NSS = SPI_NSS_SOFT;
-    }
-    else
+    uint8_t is_slave = 0;
+    if (strcasecmp(cmd->args[1], "SLAVE") == 0)
+        is_slave = 1;
+    else if (strcasecmp(cmd->args[1], "MASTER") != 0)
     {
         Mimic_SendResponse("ERROR: Mode must be MASTER or SLAVE\r\n");
         return;
     }
 
-    /* MASTER MODE CONFIG (Regular SPI) */
+    if (is_slave && hspi != &hspi1)
+    {
+        Mimic_SendResponse("ERROR: SLAVE mode is currently supported on SPI1 only\r\n");
+        return;
+    }
+
+    uint32_t speed = (uint32_t)strtoul(cmd->args[2], NULL, 10);
+    if (speed < 100 || speed > 50000000)
+    {
+        Mimic_SendResponse("ERROR: Invalid speed (100-50000000 Hz)\r\n");
+        return;
+    }
+
+    uint32_t cpol = SPI_POLARITY_LOW;
+    if (cmd->argc >= 4)
+    {
+        if (strcmp(cmd->args[3], "1") == 0) cpol = SPI_POLARITY_HIGH;
+        else if (strcmp(cmd->args[3], "0") != 0)
+        {
+            Mimic_SendResponse("ERROR: CPOL must be 0 or 1\r\n");
+            return;
+        }
+    }
+
+    uint32_t cpha = SPI_PHASE_1EDGE;
+    if (cmd->argc >= 5)
+    {
+        if (strcmp(cmd->args[4], "1") == 0) cpha = SPI_PHASE_2EDGE;
+        else if (strcmp(cmd->args[4], "0") != 0)
+        {
+            Mimic_SendResponse("ERROR: CPHA must be 0 or 1\r\n");
+            return;
+        }
+    }
+
+    uint32_t datasize = SPI_DATASIZE_8BIT;
+    if (cmd->argc >= 6)
+    {
+        if (strcmp(cmd->args[5], "16") == 0) datasize = SPI_DATASIZE_16BIT;
+        else if (strcmp(cmd->args[5], "8") != 0)
+        {
+            Mimic_SendResponse("ERROR: Data size must be 8 or 16\r\n");
+            return;
+        }
+    }
+
+    uint32_t firstbit = SPI_FIRSTBIT_MSB;
+    if (cmd->argc >= 7)
+    {
+        if (strcasecmp(cmd->args[6], "LSB") == 0) firstbit = SPI_FIRSTBIT_LSB;
+        else if (strcasecmp(cmd->args[6], "MSB") != 0)
+        {
+            Mimic_SendResponse("ERROR: Bit order must be MSB or LSB\r\n");
+            return;
+        }
+    }
+
+    /* Optional automatic CS pin for master mode */
+    if (!is_slave && cmd->argc >= 8)
+    {
+        GPIO_TypeDef *cs_port;
+        uint16_t cs_pin;
+        if (!Mimic_ParsePin(cmd->args[7], &cs_port, &cs_pin))
+        {
+            Mimic_SendResponseF("ERROR: Invalid CS pin '%s'\r\n", cmd->args[7]);
+            return;
+        }
+        Mimic_EnableGPIOClock(cs_port);
+        GPIO_InitTypeDef cs_init = {0};
+        cs_init.Pin = cs_pin;
+        cs_init.Mode = GPIO_MODE_OUTPUT_PP;
+        cs_init.Pull = GPIO_NOPULL;
+        cs_init.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+        HAL_GPIO_Init(cs_port, &cs_init);
+        HAL_GPIO_WritePin(cs_port, cs_pin, GPIO_PIN_SET);
+
+        spi_cs_pins[spi_idx].port = cs_port;
+        spi_cs_pins[spi_idx].pin = cs_pin;
+        spi_cs_pins[spi_idx].configured = 1U;
+    }
+    else
+    {
+        spi_cs_pins[spi_idx].configured = 0U;
+    }
+
+    if (hspi == &hspi1)
+    {
+        spi1_slave_active = 0;
+        EXTI->IMR &= ~EXTI_IMR_MR4;
+        HAL_NVIC_DisableIRQ(EXTI4_IRQn);
+        __HAL_RCC_SPI1_CLK_ENABLE();
+        hspi->Instance = SPI1;
+    }
+    else if (hspi == &hspi2)
+    {
+        __HAL_RCC_SPI2_CLK_ENABLE();
+        hspi->Instance = SPI2;
+    }
+    else
+    {
+        __HAL_RCC_SPI3_CLK_ENABLE();
+        hspi->Instance = SPI3;
+    }
+
+    HAL_SPI_DeInit(hspi);
+    Mimic_ConfigureSPIGPIO(hspi->Instance, is_slave);
+
+    hspi->Init.Mode = is_slave ? SPI_MODE_SLAVE : SPI_MODE_MASTER;
     hspi->Init.Direction = SPI_DIRECTION_2LINES;
-    hspi->Init.DataSize = SPI_DATASIZE_8BIT;
+    hspi->Init.DataSize = datasize;
+    hspi->Init.CLKPolarity = cpol;
+    hspi->Init.CLKPhase = cpha;
+    hspi->Init.NSS = is_slave ? SPI_NSS_HARD_INPUT : SPI_NSS_SOFT;
+    hspi->Init.FirstBit = firstbit;
+    hspi->Init.TIMode = SPI_TIMODE_DISABLE;
+    hspi->Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
 
-    /* Parse CPOL (0: LOW, 1: HIGH, default 0) */
-    if (cmd->argc >= 4 && strcmp(cmd->args[3], "1") == 0)
+    if (!is_slave)
     {
-        hspi->Init.CLKPolarity = SPI_POLARITY_HIGH;
+        uint32_t pclk = (hspi->Instance == SPI1) ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
+        hspi->Init.BaudRatePrescaler = Mimic_SelectSPIPrescaler(pclk, speed);
+    }
+
+    if (HAL_SPI_Init(hspi) != HAL_OK)
+    {
+        hspi->Instance = NULL;
+        Mimic_SendResponse("ERROR: SPI init failed\r\n");
+        return;
+    }
+
+    if (is_slave)
+    {
+        if (datasize != SPI_DATASIZE_8BIT)
+        {
+            Mimic_SendResponse("ERROR: SPI1 slave register-map mode requires 8-bit data size\r\n");
+            HAL_SPI_DeInit(hspi);
+            hspi->Instance = NULL;
+            return;
+        }
+        memset(spi_register_map[0], 0, MIMIC_REG_MAP_SIZE);
+        spi1_reg_addr = 0;
+        spi1_expect_data = 0;
+        spi1_tx_buf = 0x00;
+        spi1_slave_active = 1U;
+
+        HAL_NVIC_SetPriority(SPI1_IRQn, 3, 0);
+        HAL_NVIC_EnableIRQ(SPI1_IRQn);
+        Mimic_SPI1_EnableCSInterrupt();
+
+        HAL_SPI_TransmitReceive_IT(hspi, &spi1_tx_buf, &spi1_rx_buf, 1);
+        Mimic_SendResponseF("OK: SPI1 initialized as SLAVE (CPOL=%lu CPHA=%lu)\r\n",
+                            (cpol == SPI_POLARITY_HIGH) ? 1UL : 0UL,
+                            (cpha == SPI_PHASE_2EDGE) ? 1UL : 0UL);
     }
     else
     {
-        hspi->Init.CLKPolarity = SPI_POLARITY_LOW;
+        Mimic_SendResponseF("OK: SPI%d initialized as MASTER\r\n", spi_idx + 1);
     }
-
-    /* Parse CPHA (0: 1EDGE, 1: 2EDGE, default 0) */
-    if (cmd->argc >= 5 && strcmp(cmd->args[4], "1") == 0)
-    {
-        hspi->Init.CLKPhase = SPI_PHASE_2EDGE;
-    }
-    else
-    {
-        hspi->Init.CLKPhase = SPI_PHASE_1EDGE;
-    }
-
-    hspi->Init.FirstBit = SPI_FIRSTBIT_MSB;
-
-    uint32_t pclk = (hspi->Instance == SPI1) ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
-    uint32_t prescaler = SPI_BAUDRATEPRESCALER_256;
-    if (pclk / 256 >= speed) prescaler = SPI_BAUDRATEPRESCALER_256;
-    else if (pclk / 128 >= speed) prescaler = SPI_BAUDRATEPRESCALER_128;
-    else if (pclk / 64 >= speed) prescaler = SPI_BAUDRATEPRESCALER_64;
-    else if (pclk / 32 >= speed) prescaler = SPI_BAUDRATEPRESCALER_32;
-    else if (pclk / 16 >= speed) prescaler = SPI_BAUDRATEPRESCALER_16;
-    else if (pclk / 8 >= speed) prescaler = SPI_BAUDRATEPRESCALER_8;
-    else if (pclk / 4 >= speed) prescaler = SPI_BAUDRATEPRESCALER_4;
-    else prescaler = SPI_BAUDRATEPRESCALER_2;
-    
-    hspi->Init.BaudRatePrescaler = prescaler;
-    HAL_SPI_Init(hspi);
-    Mimic_SendResponseF("OK: SPI %s Initialized\r\n", cmd->args[0]);
 }
 
-/**
-  * @brief  SPI_SEND <INSTANCE> <DATA>
-  */
 void Mimic_CMD_SPI_SEND(Mimic_Command_t *cmd)
 {
     if (cmd->argc < 2)
     {
-        Mimic_SendResponse("Usage: SPI_SEND <1-5> <HEX_DATA>\r\n");
-        Mimic_SendResponse("  Example: SPI_SEND 1 A5 3C FF\r\n");
-        Mimic_SendResponse("  Example: SPI_SEND 2 0123456789ABCDEF\r\n");
-        Mimic_SendResponse("  Note: CS is automatically controlled if configured in SPI_INIT\r\n");
+        Mimic_SendResponse("Usage: SPI_SEND <1-3> <HEX_DATA>\r\n");
         return;
     }
-    
+
     SPI_HandleTypeDef *hspi = Mimic_GetSPIHandle(cmd->args[0]);
-    if (hspi == NULL || hspi->Instance == NULL)
+    int spi_idx = Mimic_GetSPIIndex(hspi);
+    if (hspi == NULL || spi_idx < 0 || hspi->Instance == NULL)
     {
-        Mimic_SendResponse("ERROR: SPI not initialized. Use SPI_INIT first.\r\n");
+        Mimic_SendResponse("ERROR: SPI not initialized\r\n");
         return;
     }
-    
-    uint8_t spi_idx = atoi(cmd->args[0]) - 1;
-    
-    /* Combine all args as hex data */
+
     char hex_str[MIMIC_MAX_CMD_LEN] = {0};
-    for (int i = 1; i < cmd->argc; i++)
+    size_t pos = 0;
+    for (int i = 1; i < cmd->argc && pos < sizeof(hex_str) - 1; i++)
     {
-        if (i > 1) strcat(hex_str, " ");
-        strcat(hex_str, cmd->args[i]);
+        if (i > 1 && pos < sizeof(hex_str) - 1) hex_str[pos++] = ' ';
+        size_t n = strlen(cmd->args[i]);
+        if (n > sizeof(hex_str) - 1 - pos) n = sizeof(hex_str) - 1 - pos;
+        memcpy(&hex_str[pos], cmd->args[i], n);
+        pos += n;
     }
-    
+
     uint8_t data[64];
     uint16_t len = Mimic_ParseHexData(hex_str, data, sizeof(data));
-    
     if (len == 0)
     {
-        Mimic_SendResponse("ERROR: No valid hex data\r\n");
+        Mimic_SendResponse("ERROR: Invalid hex data\r\n");
         return;
     }
-    
-    /* Assert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
+
+    uint16_t xfer_count = len;
+    if (hspi->Init.DataSize == SPI_DATASIZE_16BIT)
     {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_RESET);
-    }
-    
-    HAL_StatusTypeDef status = HAL_SPI_Transmit(hspi, data, len, 1000);
-    
-    /* Deassert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
-    {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_SET);
-    }
-    
-    if (status == HAL_OK)
-    {
-        Mimic_SendResponseF("OK: Sent %d bytes: ", len);
-        for (int i = 0; i < len; i++)
+        if (len % 2 != 0)
         {
-            Mimic_SendResponseF("%02X ", data[i]);
+            Mimic_SendResponse("ERROR: 16-bit mode requires an even number of bytes\r\n");
+            return;
         }
-        Mimic_SendResponse("\r\n");
+        xfer_count = (uint16_t)(len / 2);
     }
+
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_RESET);
+    HAL_StatusTypeDef status = HAL_SPI_Transmit(hspi, data, xfer_count, 1000);
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_SET);
+
+    if (status == HAL_OK)
+        Mimic_SendResponseF("OK: Sent %u bytes\r\n", len);
     else
-    {
         Mimic_SendResponse("ERROR: Transmit failed\r\n");
-    }
 }
 
-/**
-  * @brief  SPI_RECV <INSTANCE> <LENGTH> [TIMEOUT_MS]
-  */
 void Mimic_CMD_SPI_RECV(Mimic_Command_t *cmd)
 {
     if (cmd->argc < 2)
     {
-        Mimic_SendResponse("Usage: SPI_RECV <1-5> <LENGTH> [TIMEOUT_MS]\r\n");
-        Mimic_SendResponse("  Example: SPI_RECV 1 4 500\r\n");
-        Mimic_SendResponse("  Note: CS is automatically controlled if configured in SPI_INIT\r\n");
+        Mimic_SendResponse("Usage: SPI_RECV <1-3> <LENGTH> [TIMEOUT_MS]\r\n");
         return;
     }
-    
+
     SPI_HandleTypeDef *hspi = Mimic_GetSPIHandle(cmd->args[0]);
-    if (hspi == NULL || hspi->Instance == NULL)
+    int spi_idx = Mimic_GetSPIIndex(hspi);
+    if (hspi == NULL || spi_idx < 0 || hspi->Instance == NULL)
     {
-        Mimic_SendResponse("ERROR: SPI not initialized. Use SPI_INIT first.\r\n");
+        Mimic_SendResponse("ERROR: SPI not initialized\r\n");
         return;
     }
-    
-    uint8_t spi_idx = atoi(cmd->args[0]) - 1;
-    
-    uint16_t length = atoi(cmd->args[1]);
-    if (length > 64) length = 64;
-    
-    uint32_t timeout = 1000;
-    if (cmd->argc >= 3)
+
+    uint16_t length = (uint16_t)atoi(cmd->args[1]);
+    if (length == 0 || length > 64)
     {
-        timeout = atoi(cmd->args[2]);
+        Mimic_SendResponse("ERROR: Length must be 1-64\r\n");
+        return;
     }
-    
-    uint8_t buffer[65] = {0};
-    
-    /* Assert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
+
+    uint16_t xfer_count = length;
+    if (hspi->Init.DataSize == SPI_DATASIZE_16BIT)
     {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_RESET);
+        if (length % 2 != 0)
+        {
+            Mimic_SendResponse("ERROR: 16-bit mode requires an even byte length\r\n");
+            return;
+        }
+        xfer_count = (uint16_t)(length / 2);
     }
-    
-    HAL_StatusTypeDef status = HAL_SPI_Receive(hspi, buffer, length, timeout);
-    
-    /* Deassert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
-    {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_SET);
-    }
-    
+
+    uint32_t timeout = (cmd->argc >= 3) ? (uint32_t)strtoul(cmd->args[2], NULL, 10) : 1000U;
+    uint8_t buffer[64] = {0};
+
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_RESET);
+    HAL_StatusTypeDef status = HAL_SPI_Receive(hspi, buffer, xfer_count, timeout);
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_SET);
+
     if (status == HAL_OK)
     {
-        Mimic_SendResponseF("OK: Received %d bytes: ", length);
-        for (int i = 0; i < length; i++)
-        {
+        Mimic_SendResponseF("OK: Received %u bytes: ", length);
+        for (uint16_t i = 0; i < length; i++)
             Mimic_SendResponseF("%02X ", buffer[i]);
-        }
         Mimic_SendResponse("\r\n");
     }
     else if (status == HAL_TIMEOUT)
@@ -400,74 +412,62 @@ void Mimic_CMD_SPI_RECV(Mimic_Command_t *cmd)
     }
 }
 
-/**
-  * @brief  SPI_TRANSFER <INSTANCE> <DATA>
-  */
 void Mimic_CMD_SPI_TRANSFER(Mimic_Command_t *cmd)
 {
     if (cmd->argc < 2)
     {
-        Mimic_SendResponse("Usage: SPI_TRANSFER <1-5> <HEX_DATA>\r\n");
-        Mimic_SendResponse("  Example: SPI_TRANSFER 1 A5 3C FF\r\n");
-        Mimic_SendResponse("  Full-duplex: sends and receives simultaneously\r\n");
-        Mimic_SendResponse("  Note: CS is automatically controlled if configured in SPI_INIT\r\n");
+        Mimic_SendResponse("Usage: SPI_TRANSFER <1-3> <HEX_DATA>\r\n");
         return;
     }
-    
+
     SPI_HandleTypeDef *hspi = Mimic_GetSPIHandle(cmd->args[0]);
-    if (hspi == NULL || hspi->Instance == NULL)
+    int spi_idx = Mimic_GetSPIIndex(hspi);
+    if (hspi == NULL || spi_idx < 0 || hspi->Instance == NULL)
     {
-        Mimic_SendResponse("ERROR: SPI not initialized. Use SPI_INIT first.\r\n");
+        Mimic_SendResponse("ERROR: SPI not initialized\r\n");
         return;
     }
-    
-    uint8_t spi_idx = atoi(cmd->args[0]) - 1;
-    
-    /* Combine all args as hex data */
+
     char hex_str[MIMIC_MAX_CMD_LEN] = {0};
-    for (int i = 1; i < cmd->argc; i++)
+    size_t pos = 0;
+    for (int i = 1; i < cmd->argc && pos < sizeof(hex_str) - 1; i++)
     {
-        if (i > 1) strcat(hex_str, " ");
-        strcat(hex_str, cmd->args[i]);
+        if (i > 1 && pos < sizeof(hex_str) - 1) hex_str[pos++] = ' ';
+        size_t n = strlen(cmd->args[i]);
+        if (n > sizeof(hex_str) - 1 - pos) n = sizeof(hex_str) - 1 - pos;
+        memcpy(&hex_str[pos], cmd->args[i], n);
+        pos += n;
     }
-    
+
     uint8_t tx_data[64];
     uint8_t rx_data[64] = {0};
     uint16_t len = Mimic_ParseHexData(hex_str, tx_data, sizeof(tx_data));
-    
     if (len == 0)
     {
-        Mimic_SendResponse("ERROR: No valid hex data\r\n");
+        Mimic_SendResponse("ERROR: Invalid hex data\r\n");
         return;
     }
-    
-    /* Assert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
+
+    uint16_t xfer_count = len;
+    if (hspi->Init.DataSize == SPI_DATASIZE_16BIT)
     {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_RESET);
+        if (len % 2 != 0)
+        {
+            Mimic_SendResponse("ERROR: 16-bit mode requires an even number of bytes\r\n");
+            return;
+        }
+        xfer_count = (uint16_t)(len / 2);
     }
-    
-    HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(hspi, tx_data, rx_data, len, 1000);
-    
-    /* Deassert CS if configured */
-    if (spi_cs_pins[spi_idx].configured)
-    {
-        HAL_GPIO_WritePin(spi_cs_pins[spi_idx].port, spi_cs_pins[spi_idx].pin, GPIO_PIN_SET);
-    }
-    
+
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_RESET);
+    HAL_StatusTypeDef status = HAL_SPI_TransmitReceive(hspi, tx_data, rx_data, xfer_count, 1000);
+    Mimic_SPI_SetCS((uint8_t)spi_idx, GPIO_PIN_SET);
+
     if (status == HAL_OK)
     {
-        Mimic_SendResponseF("OK: Transfer complete (%d bytes)\r\n", len);
-        Mimic_SendResponse("  TX: ");
-        for (int i = 0; i < len; i++)
-        {
-            Mimic_SendResponseF("%02X ", tx_data[i]);
-        }
-        Mimic_SendResponse("\r\n  RX: ");
-        for (int i = 0; i < len; i++)
-        {
+        Mimic_SendResponseF("OK: Transfer %u bytes RX: ", len);
+        for (uint16_t i = 0; i < len; i++)
             Mimic_SendResponseF("%02X ", rx_data[i]);
-        }
         Mimic_SendResponse("\r\n");
     }
     else
@@ -476,168 +476,152 @@ void Mimic_CMD_SPI_TRANSFER(Mimic_Command_t *cmd)
     }
 }
 
-/**
-  * @brief  SPI_CS <PIN> <HIGH|LOW>
-  */
 void Mimic_CMD_SPI_CS(Mimic_Command_t *cmd)
 {
     if (cmd->argc < 2)
     {
         Mimic_SendResponse("Usage: SPI_CS <PIN> <HIGH|LOW>\r\n");
-        Mimic_SendResponse("  Example: SPI_CS A4 LOW   (assert CS)\r\n");
-        Mimic_SendResponse("  Example: SPI_CS A4 HIGH  (deassert CS)\r\n");
         return;
     }
-    
+
     GPIO_TypeDef *port;
     uint16_t pin;
-    
     if (!Mimic_ParsePin(cmd->args[0], &port, &pin))
     {
         Mimic_SendResponseF("ERROR: Invalid pin '%s'\r\n", cmd->args[0]);
         return;
     }
-    
-    /* Ensure pin is configured as output */
-    if (port == GPIOA) __HAL_RCC_GPIOA_CLK_ENABLE();
-    else if (port == GPIOB) __HAL_RCC_GPIOB_CLK_ENABLE();
-    else if (port == GPIOC) __HAL_RCC_GPIOC_CLK_ENABLE();
-    else if (port == GPIOD) __HAL_RCC_GPIOD_CLK_ENABLE();
-    else if (port == GPIOE) __HAL_RCC_GPIOE_CLK_ENABLE();
-    
+
+    GPIO_PinState level;
+    if (strcasecmp(cmd->args[1], "HIGH") == 0)
+        level = GPIO_PIN_SET;
+    else if (strcasecmp(cmd->args[1], "LOW") == 0)
+        level = GPIO_PIN_RESET;
+    else
+    {
+        Mimic_SendResponse("ERROR: State must be HIGH or LOW\r\n");
+        return;
+    }
+
+    Mimic_EnableGPIOClock(port);
     GPIO_InitTypeDef GPIO_InitStruct = {0};
     GPIO_InitStruct.Pin = pin;
     GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     HAL_GPIO_Init(port, &GPIO_InitStruct);
-    
-    if (strcmp(cmd->args[1], "HIGH") == 0)
-    {
-        HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
-        Mimic_SendResponseF("OK: CS %s = HIGH (deasserted)\r\n", cmd->args[0]);
-    }
-    else if (strcmp(cmd->args[1], "LOW") == 0)
-    {
-        HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
-        Mimic_SendResponseF("OK: CS %s = LOW (asserted)\r\n", cmd->args[0]);
-    }
-    else
-    {
-        Mimic_SendResponse("ERROR: State must be HIGH or LOW\r\n");
-    }
+    HAL_GPIO_WritePin(port, pin, level);
+
+    Mimic_SendResponseF("OK: CS %s = %s\r\n", cmd->args[0], level == GPIO_PIN_SET ? "HIGH" : "LOW");
 }
 
-/**
-  * @brief  SPI_STATUS - Show SPI status
-  */
 void Mimic_CMD_SPI_STATUS(Mimic_Command_t *cmd)
 {
     Mimic_SendResponse("SPI Status:\r\n");
-    
-    const char *spi_names[] = {"SPI1", "SPI2", "SPI3", "SPI4", "SPI5"};
-    SPI_HandleTypeDef *spi_handles[] = {&hspi1, &hspi2, &hspi3, &hspi4, &hspi5};
-    const char *spi_pins[][3] = {
-        {"PA5/PA6/PA7", "PA4"},
-        {"PB13/PB14/PB15", "PB12"},
-        {"PB3/PB4/PB5", "PA15"},
-        {"PE2/PE5/PE6", "PE4"},
-        {"PE12/PE13/PE14", "PE11"}
+    static const char *const names[MIMIC_SPI_COUNT] = {"SPI1", "SPI2", "SPI3"};
+    SPI_HandleTypeDef *handles[MIMIC_SPI_COUNT] = {&hspi1, &hspi2, &hspi3};
+    static const char *const pins[MIMIC_SPI_COUNT] = {
+        "PA5/PA6/PA7 (NSS:PA4)",
+        "PB13/PB14/PB15",
+        "PB3/PB4/PB5"
     };
-    
-    for (int i = 0; i < 5; i++)
+
+    for (int i = 0; i < MIMIC_SPI_COUNT; i++)
     {
-        if (spi_handles[i]->Instance != NULL)
+        if (handles[i]->Instance != NULL)
         {
-            uint32_t pclk = (i == 0) ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
-            uint32_t prescaler = spi_handles[i]->Init.BaudRatePrescaler;
-            uint32_t div = 2 << ((prescaler >> 3) & 0x07);
-            uint32_t speed = pclk / div;
-            
-            Mimic_SendResponseF("  %s: %s, %lu Hz (%s/%s/%s)\r\n", 
-                                spi_names[i],
-                                spi_handles[i]->Init.Mode == SPI_MODE_MASTER ? "MASTER" : "SLAVE",
-                                speed,
-                                spi_pins[i][0],
-                                spi_pins[i][1],
-                                spi_handles[i]->Init.DataSize == SPI_DATASIZE_16BIT ? "16-bit" : "8-bit");
+            if (handles[i]->Init.Mode == SPI_MODE_SLAVE)
+            {
+                Mimic_SendResponseF("  %s: SLAVE, external clk, %s (%s)\r\n",
+                                    names[i],
+                                    (handles[i]->Init.DataSize == SPI_DATASIZE_16BIT) ? "16-bit" : "8-bit",
+                                    pins[i]);
+            }
+            else
+            {
+                uint32_t pclk = (i == 0) ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
+                uint32_t div = 2U << ((handles[i]->Init.BaudRatePrescaler >> 3) & 0x07U);
+                uint32_t speed = pclk / div;
+
+                Mimic_SendResponseF("  %s: MASTER, %lu Hz, %s (%s)\r\n",
+                                    names[i],
+                                    speed,
+                                    (handles[i]->Init.DataSize == SPI_DATASIZE_16BIT) ? "16-bit" : "8-bit",
+                                    pins[i]);
+            }
         }
         else
         {
-            Mimic_SendResponseF("  %s: Not initialized\r\n", spi_names[i]);
+            Mimic_SendResponseF("  %s: Not initialized (%s)\r\n", names[i], pins[i]);
         }
     }
 }
 
-/* ========================== SPI CALLBACKS ================================ */
+/* ========================== SPI1 SLAVE CALLBACKS ========================== */
 
-// ACCURATE BMP280 SPI SLAVE CALLBACK
+/**
+  * @brief  Generic 7-bit register-addressed SPI1 slave callback.
+  *         First byte: bit 7 = read(1)/write(0), bits 6..0 = register address.
+  *         Subsequent bytes: read or write spi_register_map[0] with auto-increment.
+  */
 void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
 {
-    if (hspi->Instance == SPI1)
+    if (hspi->Instance != SPI1 || !spi1_slave_active) return;
+
+    uint8_t rx_byte = spi1_rx_buf;
+
+    if (!spi1_expect_data)
     {
-        uint8_t rx_byte = spi_rx_buf[0];
-        
-        if (spi_state == 0) // Address Byte received
-        {
-            // BMP280 SPI: Bit 7 is 1 for Read, 0 for Write. 
-            // Register addresses are 7-bit (0x00-0x7F).
-            current_reg_addr = rx_byte & 0x7F; 
-            spi_state = 1;
-            
-            // Prepare the FIRST data byte for the NEXT transfer
-            // We use the 7-bit address for our internal map
-            spi_tx_buf[0] = i2c_register_map[current_reg_addr];
-        }
-        else // Data Byte (Master is reading or writing)
-        {
-            // Auto-increment for burst reads
-            current_reg_addr = (current_reg_addr + 1) & 0x7F;
-            spi_tx_buf[0] = i2c_register_map[current_reg_addr];
-            
-            // HEARTBEAT: Slightly increment temperature for simulation
-            if (current_reg_addr == 0x7A) { // 0xFA & 0x7F = 0x7A
-                i2c_register_map[0x7A]++;
-            }
-        }
-        
-        HAL_SPI_TransmitReceive_IT(hspi, (uint8_t*)&spi_tx_buf[0], (uint8_t*)&spi_rx_buf[0], 1);
+        spi1_is_write = (uint8_t)((rx_byte & 0x80U) == 0U);
+        spi1_reg_addr = (uint8_t)(rx_byte & 0x7FU);
+        spi1_expect_data = 1U;
+        spi1_tx_buf = spi_register_map[0][spi1_reg_addr];
     }
+    else
+    {
+        if (spi1_is_write)
+        {
+            spi_register_map[0][spi1_reg_addr] = rx_byte;
+        }
+        spi1_reg_addr = (uint8_t)((spi1_reg_addr + 1U) & 0x7FU);
+        spi1_tx_buf = spi_register_map[0][spi1_reg_addr];
+    }
+
+    HAL_SPI_TransmitReceive_IT(hspi, &spi1_tx_buf, &spi1_rx_buf, 1);
 }
 
-// Reset SPI on CS Falling Edge (via EXTI)
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
-    if (GPIO_Pin == GPIO_PIN_4) // CS (PA4)
+    if (GPIO_Pin == GPIO_PIN_4 && spi1_slave_active)
     {
-        if (!(GPIOA->IDR & GPIO_PIN_4)) // Falling edge (CS Active)
+        if ((GPIOA->IDR & GPIO_PIN_4) == 0U)
         {
-            spi_state = 0;
-            spi_tx_buf[0] = 0x00; 
-            HAL_SPI_Abort(&hspi1);
-            HAL_SPI_TransmitReceive_IT(&hspi1, (uint8_t*)&spi_tx_buf[0], (uint8_t*)&spi_rx_buf[0], 1);
+            spi1_expect_data = 0;
+            spi1_is_write = 0;
+            spi1_tx_buf = 0x00;
+            HAL_SPI_Abort_IT(&hspi1);
+            HAL_SPI_TransmitReceive_IT(&hspi1, &spi1_tx_buf, &spi1_rx_buf, 1);
         }
     }
 }
 
-// Check CS (PA4) in the main loop to reset sync
 void Mimic_SPI_Sync(void)
 {
-    if (GPIOA->IDR & GPIO_PIN_4) // CS is HIGH (Idle)
+    if (!spi1_slave_active) return;
+    if ((GPIOA->IDR & GPIO_PIN_4) != 0U)
     {
-        spi_state = 0;
-        // Pre-load the ID register into tx_buf for the next burst
-        spi_tx_buf[0] = i2c_register_map[0xD0];
+        spi1_expect_data = 0;
+        spi1_tx_buf = 0x00;
     }
 }
 
 void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
 {
-    if (hspi->Instance == SPI1)
+    if (hspi->Instance == SPI1 && spi1_slave_active)
     {
-        // Reset SPI Slave state on error
         HAL_SPI_Abort_IT(hspi);
-        HAL_SPI_TransmitReceive_IT(hspi, spi_tx_buf, spi_rx_buf, 1);
+        spi1_expect_data = 0;
+        spi1_tx_buf = 0x00;
+        HAL_SPI_TransmitReceive_IT(hspi, &spi1_tx_buf, &spi1_rx_buf, 1);
     }
 }
-

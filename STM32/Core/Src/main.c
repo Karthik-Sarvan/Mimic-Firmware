@@ -1,17 +1,14 @@
-/* USER CODE BEGIN Header */
 /**
   ******************************************************************************
   * @file           : main.c
   * @brief          : MIMIC - Hardware Peripheral Control Interface
   ******************************************************************************
-  * @attention
   *
-  * MIMIC Firmware for STM32F411VET6 Discovery Board
-  * Control GPIO, UART, I2C, SPI via simple text commands
+  * MIMIC Firmware for STM32F411CEU6 BlackPill
+  * Control GPIO, UART, I2C, and SPI via serial text commands on USART2.
   *
   ******************************************************************************
   */
-/* USER CODE END Header */
 
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
@@ -31,25 +28,23 @@ int main(void)
     /* MCU Configuration */
     HAL_Init();
     SystemClock_Config();
-    
-    /* Initialize peripherals */
+
+    /* Initialize GPIO clocks and host UART (USART2: PA2 TX / PA3 RX) */
     MX_GPIO_Init();
-    MX_USART1_UART_Init();
     MX_USART2_UART_Init();
-    
+
     /* Initialize Mimic command interface */
     Mimic_Init();
-    
+
     /* Main loop */
     while (1)
     {
-        /* Process Mimic commands (non-blocking) */
         Mimic_Process();
     }
 }
 
 /**
-  * @brief System Clock Configuration
+  * @brief System Clock Configuration (100 MHz from HSI PLL)
   * @retval None
   */
 void SystemClock_Config(void)
@@ -69,7 +64,7 @@ void SystemClock_Config(void)
     RCC_OscInitStruct.PLL.PLLN = 100;
     RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
     RCC_OscInitStruct.PLL.PLLQ = 4;
-    
+
     if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
     {
         Error_Handler();
